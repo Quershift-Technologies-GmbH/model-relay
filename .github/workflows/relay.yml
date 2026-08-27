@@ -1,0 +1,151 @@
+name: relay-model-to-ghcr
+
+# Spiegelt ein HuggingFace-Modell nach GHCR, damit ein Cluster hinter einem
+# restriktiven Proxy es ziehen kann.
+#
+# Hintergrund: Der UDE-Sophos-Proxy faehrt eine Allowlist — huggingface.co,
+# modelscope.cn, alle Cloud-Speicher und selbst example.com sind gesperrt.
+# Offen sind nur GitHub, ghcr.io/docker.io und ein paar Paket-Repos.
+#
+# Warum eine Datei pro Job: GitHub-Runner haben ~14 GB freie Platte, das Modell
+# hat 52 GB. Ein Job, der alles am Stueck haelt, laeuft zwangslaeufig voll.
+# Jede Datei wird als eigener OCI-Artefakt-Tag gepusht.
+
+on:
+  workflow_dispatch:
+    inputs:
+      hf_repo:
+        description: HuggingFace-Repo (z.B. Qwen/Qwen3.8-27B)
+        required: true
+        default: Qwen/Qwen3.8-27B
+      package:
+        description: GHCR-Paketname
+        required: true
+        default: qwen38-27b
+      max_parallel:
+        description: Wie viele Dateien gleichzeitig
+        required: false
+        default: "8"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  enumerate:
+    runs-on: ubuntu-latest
+    outputs:
+      files: ${{ steps.list.outputs.files }}
+      count: ${{ steps.list.outputs.count }}
+    steps:
+      - name: Dateiliste von HuggingFace holen
+        id: list
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          AUTH=()
+          [ -n "${HF_TOKEN:-}" ] && AUTH=(-H "Authorization: Bearer $HF_TOKEN")
+          curl -fsSL "${AUTH[@]}" \
+            "https://huggingface.co/api/models/${{ inputs.hf_repo }}" > model.json
+          # .safetensors + Konfig/Tokenizer. Alles andere (README, Bilder,
+          # .gitattributes) waere nur Ballast im Registry.
+          jq -c '[.siblings[].rfilename
+                  | select(test("\\.(safetensors|json|jinja|txt|model)$"))]' \
+            model.json > files.json
+          echo "files=$(cat files.json)" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq length files.json)" >> "$GITHUB_OUTPUT"
+          echo "### $(jq length files.json) Dateien" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[]' files.json >> "$GITHUB_STEP_SUMMARY"
+
+  push:
+    needs: enumerate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(inputs.max_parallel) }}
+      matrix:
+        file: ${{ fromJson(needs.enumerate.outputs.files) }}
+    steps:
+      - name: Platte freiraeumen
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL || true
+          df -h / | tail -1
+
+      - name: oras installieren
+        run: |
+          set -euo pipefail
+          VER=1.2.0
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${VER}/oras_${VER}_linux_amd64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin oras
+          oras version
+
+      - name: Datei laden
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          AUTH=()
+          [ -n "${HF_TOKEN:-}" ] && AUTH=(-H "Authorization: Bearer $HF_TOKEN")
+          mkdir -p payload
+          # basename: Dateien koennen in Unterordnern liegen, im Zielverzeichnis
+          # sollen sie flach ankommen (so erwartet es vLLM).
+          NAME="$(basename '${{ matrix.file }}')"
+          curl -fSL --retry 5 --retry-delay 10 --retry-all-errors "${AUTH[@]}" \
+            -o "payload/$NAME" \
+            "https://huggingface.co/${{ inputs.hf_repo }}/resolve/main/${{ matrix.file }}"
+          ls -lh "payload/$NAME"
+          sha256sum "payload/$NAME" | tee "payload/$NAME.sha256"
+
+      - name: Nach GHCR pushen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          NAME="$(basename '${{ matrix.file }}')"
+          # OCI-Tags erlauben nur [A-Za-z0-9._-] und duerfen nicht mit . oder -
+          # beginnen. Punkte sind erlaubt, aber wir normalisieren defensiv.
+          TAG="$(echo "$NAME" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^[.-]*//')"
+          OWNER="$(echo '${{ github.repository_owner }}' | tr 'A-Z' 'a-z')"
+          REF="ghcr.io/${OWNER}/${{ inputs.package }}:${TAG}"
+          echo "$GH_TOKEN" | oras login ghcr.io -u '${{ github.actor }}' --password-stdin
+          cd payload
+          oras push "$REF" \
+            --annotation "org.opencontainers.image.title=$NAME" \
+            --annotation "hf.repo=${{ inputs.hf_repo }}" \
+            "$NAME:application/octet-stream" "$NAME.sha256:text/plain"
+          echo "$REF" >> "$GITHUB_STEP_SUMMARY"
+
+  index:
+    needs: [enumerate, push]
+    if: always() && needs.enumerate.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: oras installieren
+        run: |
+          set -euo pipefail
+          VER=1.2.0
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${VER}/oras_${VER}_linux_amd64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin oras
+
+      - name: Index-Tag pushen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OWNER="$(echo '${{ github.repository_owner }}' | tr 'A-Z' 'a-z')"
+          # Der Index sagt der Cluster-Seite, welche Tags sie ziehen muss —
+          # sonst muesste sie die Registry auflisten, was Auth braucht.
+          cat > index.json <<EOF
+          {
+            "hf_repo": "${{ inputs.hf_repo }}",
+            "package": "${{ inputs.package }}",
+            "count": ${{ needs.enumerate.outputs.count }},
+            "files": ${{ needs.enumerate.outputs.files }}
+          }
+          EOF
+          jq . index.json
+          echo "$GH_TOKEN" | oras login ghcr.io -u '${{ github.actor }}' --password-stdin
+          oras push "ghcr.io/${OWNER}/${{ inputs.package }}:index" \
+            index.json:application/json
